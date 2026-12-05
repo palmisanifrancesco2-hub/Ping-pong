@@ -2,6 +2,7 @@ import {describe,expect,it} from 'vitest';
 import {BlindStudy,agreementBlend,blindArchiveCsv,blindAudit,blindHistory,blindSummary,buildElo,freezeWinner,historyClosingBudget,historyRefresh,marketBlend25,recheckedPriceSummary,recheckWinnerPrices,settleObserved,tournamentDay,weeklyClosingOrder,weeklyScanOverdue} from '../server/blind-study';
 import {disagreementStartAt} from '../src/domain/underdog-study';
 import type {FeedMatch,FeedQuote} from '../src/shared/board';
+import vercel from '../vercel.json';
 
 const now=Date.parse('2026-11-21T18:00:00Z');
 const iso=(time:number)=>new Date(time).toISOString();
@@ -13,9 +14,17 @@ const result={id:'1',home:'A',away:'B',league:'ATP Test',homeWon:true,availableA
 
 describe('winner observation frozen before outcome',()=>{
   it('budgets fewer than 5000 calls for a 31-day month of complete 20-minute scans',()=>{
-    const start=Date.parse('2026-12-01T00:05:00Z');
-    const scans=31*24*3;
-    const times=Array.from({length:scans},(_,i)=>start+i*20*60_000);
+    const start=Date.parse('2026-12-01T00:00:00Z');
+    const minutes=vercel.schedules['table-tennis-history'].schedule.split(' ')[0].split(',').map(Number);
+    expect(minutes).toEqual([5,15,25,35,45,55]);
+    const slots=new Map<number,number>();
+    for(let hour=0;hour<31*24;hour++)for(const minute of minutes){
+      const at=start+(hour*60+minute)*60_000;
+      const slot=Math.floor(at/(20*60_000));
+      if(!slots.has(slot))slots.set(slot,at);
+    }
+    const times=[...slots.values()], scans=times.length;
+    expect(scans).toBe(31*24*3);
     const closingCalls=times.reduce<number>((total,at)=>total+historyClosingBudget(at),0);
     const extraResults=times.filter(historyRefresh).length;
     expect(closingCalls).toBe(124);

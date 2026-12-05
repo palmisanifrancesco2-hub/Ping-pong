@@ -62,7 +62,7 @@
     "table-tennis-history": {
       "path": "/api/table-tennis-history",
       "requestMethod": "POST",
-      "schedule": "5,25,45 * * * *"
+      "schedule": "5,15,25,35,45,55 * * * *"
     }
   },
   "crons": [
