@@ -17,5 +17,12 @@ if(process.env.VERCEL_ENV!=='production'||process.env.APP_FORWARD_STUDY_ENABLED!
     const training=await new AdaptiveTraining(process.env).run(owner);console.info(JSON.stringify({adaptiveTrainingBootstrap:training}));
     console.info(JSON.stringify({marketStudyBootstrap:result,persisted:{captured:report.captured,settled:report.settled,pending:report.pending,observedDays:report.observedDays,scheduled:report.scheduled,operationallyValidated:false}}));
   }
-  catch{console.error('MARKET_STUDY_BOOTSTRAP_FAILED');process.exitCode=1;}
+  catch(error){
+    if(error instanceof Error&&error.cause==='RESULTS_PAYLOAD_TOO_LARGE'){
+      console.warn(JSON.stringify({marketStudyBootstrap:'deferred',code:error.cause}));
+    }else{
+      console.error('MARKET_STUDY_BOOTSTRAP_FAILED');
+      process.exitCode=1;
+    }
+  }
 }
