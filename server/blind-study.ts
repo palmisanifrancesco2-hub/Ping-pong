@@ -14,7 +14,7 @@ import { individualWinnerOffers, IndividualSports, singles } from './individual-
 import {marketEstimateReport,marketTarget} from './market-estimates.js';
 import {archivedPricingPairs,confirmedBestOfFive,isSetka,pricingCoverage,pricingReport,pricingSnapshot,savePricingSnapshots,type PricingSnapshot} from './pricing-study.js';
 import {marketPriceKey} from '../src/shared/additional-markets.js';
-import { ResultsFeed } from './results.js';
+import { ResultsFeed, type ResultsArchive } from './results.js';
 import { ForecastStore } from './forecast-store.js';
 import { MoviOddsFeed, tableTennisWinnerGroup } from './moviodds.js';
 import { ProspectiveStudy } from './prospective-study.js';
@@ -36,11 +36,19 @@ const week=7*24*hour;
 const historyWindow=12*week;
 const externalEloSlope=.851669859603553;
 const historyStart=Date.parse('2026-11-16T00:00:00Z');
+const historyResultDays=14, historyDay=24*hour, historyResultName='Table tennis daily results v1';
 type CollectionMode='daily'|'weekly'|'history';
 
 export function historyClosingBudget(at:number) {
   const utc=new Date(at);
-  return utc.getUTCHours()%4===0&&utc.getUTCMinutes()<20?1:0;
+  return utc.getUTCHours()%6===0&&utc.getUTCMinutes()<20?1:0;
+}
+
+export function historyRefresh(at:number) {
+  const utc=new Date(at);
+  if(utc.getUTCMinutes()>=20)return;
+  if(utc.getUTCHours()===3)return 'yesterday';
+  if([1,9,17].includes(utc.getUTCHours()))return 'missing';
 }
 
 export function weeklyScanOverdue(lastSuccess:number, now:number) {
@@ -66,7 +74,8 @@ type Outcome={winner:'home'|'away';finishedAt:string;availableAt:string;actualGu
 type RecheckedPrice={observedAt:number;prices:NonNullable<FrozenWinner['prices']>};
 type Row={id:string;created_at:string;parameters:{study:string;userId:string;forecast:FrozenWinner;hash:string;attempts:number;lastAttempt:number;outcome:Outcome|null;recheckedPrice?:RecheckedPrice;recheckedPair?:RecheckedPrice}};
 type Db=ReturnType<ForecastStore['db']>;
-type Source={board:Board<IndividualSport>|null;results:History[];archive?:Awaited<ReturnType<ResultsFeed['archive']>>;score?: (m:Match)=>number|undefined};
+type HistoryRead={archive:ResultsArchive;days:number;requests:number;bytes:number;todayFresh:boolean};
+type Source={board:Board<IndividualSport>|null;results:History[];archive?:ResultsArchive;historyRead?:HistoryRead;score?: (m:Match)=>number|undefined};
 
 function sourceFailure(error:unknown) {
   const code=error instanceof Error?(typeof error.cause==='string'?error.cause:error.message):'';
@@ -558,29 +567,93 @@ export class BlindStudy {
     const owner=await this.owner.ownerId();
     return this.execute(owner,this.now()+120_000,false,'history');
   }
-  private async source(sport:IndividualSport,mode:CollectionMode,started:number):Promise<Source>{
+  private async historyArchive(db:Db,started:number):Promise<HistoryRead>{
+    const dates=Array.from({length:historyResultDays},(_,i)=>new Date(started-i*historyDay).toISOString().slice(0,10));
+    const keys=dates.map(date=>studyUuid(`${historyResultName}:${date}`));
+    const [existing,[current]]=await Promise.all([
+      db.from('model_versions').select('id,parameters').in('id',keys),
+      Promise.allSettled([this.results.day(dates[0])]),
+    ]);
+    if(existing.error)throw Error('BLIND_RESULTS_CACHE_READ_FAILED');
+    const days=new Map<string,ResultsArchive>();
+    for(const row of existing.data??[]){
+      const {date,archive}=row.parameters as {date:string;archive:ResultsArchive};
+      if(keys[dates.indexOf(date)]===row.id&&archive?.source==='postgres')days.set(date,archive);
+    }
+    let requests=1,bytes=0;
+    const accept=async(date:string,result:PromiseSettledResult<ResultsArchive>)=>{
+      if(result.status==='rejected'){
+        console.warn(JSON.stringify({weeklyStudyFeed:'results',date,code:sourceFailure(result.reason)}));
+        return false;
+      }
+      const archive=result.value;
+      bytes+=archive.bytes??0;
+      if(archive.source!=='postgres'){
+        console.warn(JSON.stringify({weeklyStudyFeed:'results',date,code:'BLIND_ARCHIVE_INCOMPLETE'}));
+        return false;
+      }
+      const id=keys[dates.indexOf(date)];
+      const saved=await db.from('model_versions').upsert({id,name:historyResultName,
+        version:`${historyResultName}:${date}`,training_cutoff:archive.checkedAt,validated:false,parameters:{date,archive}},{onConflict:'id'});
+      if(saved.error)throw Error('BLIND_RESULTS_CACHE_WRITE_FAILED');
+      days.set(date,archive);
+      return true;
+    };
+    const todayFresh=await accept(dates[0],current);
+    const refresh=historyRefresh(started);
+    const yesterday=days.get(dates[1]);
+    const extra=refresh==='yesterday'||(refresh==='missing'&&(!yesterday||yesterday.checkedAt.slice(0,10)<dates[0]))
+      ?dates[1]:refresh==='missing'?dates.slice(2).find(date=>!days.has(date)):undefined;
+    // A provider error on the primary request consumes its slot without an immediate retry.
+    if(extra&&todayFresh){
+      requests++;
+      const [result]=await Promise.allSettled([this.results.day(extra)]);
+      await accept(extra,result);
+    }
+    if(!days.size)throw Error('BLIND_ARCHIVE_INCOMPLETE');
+    const byId=new Map<string,ResultsArchive['results'][number]>(), conflicts=new Set<string>();
+    for(const archive of days.values())for(const result of archive.results){
+      const previous=byId.get(result.id);
+      if(previous&&JSON.stringify(previous)!==JSON.stringify(result))conflicts.add(result.id);
+      else byId.set(result.id,result);
+    }
+    const results=[...byId.values()].filter(result=>!conflicts.has(result.id))
+      .sort((a,b)=>Date.parse(a.availableAt)-Date.parse(b.availableAt)||a.id.localeCompare(b.id));
+    const bounds=results.map(result=>result.finishedAt).sort();
+    return {days:days.size,requests,bytes,todayFresh,archive:{results,checkedAt:new Date(this.now()).toISOString(),source:'postgres',
+      from:bounds[0]??null,to:bounds.at(-1)??null,rejected:conflicts.size}};
+  }
+  private async source(sport:IndividualSport,mode:CollectionMode,started:number,db:Db):Promise<Source>{
     const weekly=mode!=='daily';
     if(sport==='table_tennis'){
       const quoteFeed=mode==='weekly'?this.weeklyFeed:mode==='history'
         ?(historyClosingBudget(started)?this.historyFeed:this.historyWinnerFeed):this.feed;
-      const [board,results]=await Promise.allSettled([quoteFeed.board(),this.results.archive()]);
+      const archiveRequest=mode==='history'
+        ?this.historyArchive(db,started).then(historyRead=>({archive:historyRead.archive,historyRead}))
+        :this.results.archive().then(archive=>({archive,historyRead:undefined}));
+      // When a second date may be fetched, read prices after the results so the
+      // board is still inside the pre-match freshness window during collection.
+      const boardRequest=mode==='history'&&historyRefresh(started)
+        ?archiveRequest.then(()=>quoteFeed.board(),()=>undefined)
+        :quoteFeed.board();
+      const [board,results]=await Promise.allSettled([boardRequest,archiveRequest]);
       if(board.status==='rejected')console.warn(JSON.stringify({weeklyStudyFeed:'board',code:sourceFailure(board.reason)}));
       if(results.status==='rejected'){
         console.warn(JSON.stringify({weeklyStudyFeed:'results',code:sourceFailure(results.reason)}));
         throw results.reason;
       }
       if(board.status==='rejected'&&!weekly)throw board.reason;
-      const archive=results.value;
+      const {archive,historyRead}=results.value;
       if(archive.source!=='postgres'){
         if(!weekly||archive.source!=='memory')throw Error('BLIND_ARCHIVE_INCOMPLETE');
         console.warn(JSON.stringify({weeklyStudyFeed:'results',code:'BLIND_ARCHIVE_INCOMPLETE'}));
-        return {board:null,results:archive.results};
+        return {board:null,results:archive.results,historyRead};
       }
-      if(weekly&&board.status==='fulfilled'&&(board.value.warming||this.now()-Date.parse(board.value.checkedAt)>30_000)){
+      if(weekly&&board.status==='fulfilled'&&board.value&&(board.value.warming||this.now()-Date.parse(board.value.checkedAt)>30_000)){
         console.warn(JSON.stringify({weeklyStudyFeed:'board',code:'BLIND_BOARD_NOT_CURRENT'}));
-        return {board:null,results:archive.results};
+        return {board:null,results:archive.results,historyRead};
       }
-      return {board:board.status==='fulfilled'?board.value:null,results:archive.results,archive,
+      return {board:board.status==='fulfilled'?board.value??null:null,results:archive.results,archive,historyRead,
         score:m=>scoreWinnerEstimate(m as FeedMatch,archive,this.now())?.homeProbability};
     }
     const [board,raw]=await Promise.all([this.additional.activeBoard(sport),readSportResults(sport,this.env,this.fetcher)]);
@@ -628,7 +701,7 @@ export class BlindStudy {
     const bySport=new Map<IndividualSport,Source>();
     const feeds=tableOnly?(['table_tennis'] as const):sports;
     await Promise.all(feeds.map(async sport=>{
-      try{bySport.set(sport,await this.source(sport,mode,started));}catch(error){console.warn(JSON.stringify({blindStudySource:'unavailable',sport,code:sourceFailure(error)}));}
+      try{bySport.set(sport,await this.source(sport,mode,started,db));}catch(error){console.warn(JSON.stringify({blindStudySource:'unavailable',sport,code:sourceFailure(error)}));}
     }));
     const seen=new Set(prior.map(r=>JSON.stringify([r.parameters.forecast.sport,r.parameters.forecast.id])));
     if(tableOnly&&!bySport.has('table_tennis'))throw Error('BLIND_STUDY_SOURCE_UNAVAILABLE');
@@ -672,7 +745,8 @@ export class BlindStudy {
         if(p===undefined)return [];
         const prices=sport==='table_tennis'?bookmakerWinnerPrices(match as FeedMatch,at)
           :individualWinnerOffers(match as FeedMatch<Exclude<IndividualSport,'table_tennis'>>,at);
-        const f=freezeWinner(match,at,p,ready!==undefined?runtimeVersion:local!==undefined?'elo-league-k24-v1':'elo-tennis-tour-k24-v1',prices);
+        const model=ready!==undefined?runtimeVersion:local!==undefined?'elo-league-k24-v1':'elo-tennis-tour-k24-v1';
+        const f=freezeWinner(match,at,p,mode==='history'?`${model}-utc14d`:model,prices);
         if(f&&sport==='table_tennis'&&at>=disagreementStartAt&&ready!==undefined&&local!==undefined){
           f.peerHomeProbability=local;
           f.externalEloCalibratedHomeProbability=1/(1+Math.exp(-externalEloSlope*Math.log(local/(1-local))));
@@ -759,7 +833,10 @@ export class BlindStudy {
         try{
           const response=await movioddsRequest(`https://moviodds.com/closing?fi=${encodeURIComponent(r.id)}`,
             {signal:AbortSignal.timeout(5500)},this.fetcher,this.env);
-          if([401,403,429,503].includes(response.status))closingAvailable=false;
+          if([401,403,429,503].includes(response.status)){
+            closingAvailable=false;
+            if(mode==='history')console.warn(JSON.stringify({weeklyStudyFeed:'closing',code:`MOVIODDS_HTTP_${response.status}`}));
+          }
           if(response.ok){
             const payload=await response.json(), target={id:r.id,home:f.home,away:f.away,finishedAt:r.finishedAt};
             const at=verifiedStart(payload,target), recordedAt=Math.max(f.seenAt,Date.parse(row.created_at));
@@ -788,7 +865,12 @@ export class BlindStudy {
         row.parameters={...p,outcome,attempts,lastAttempt};
       }
     }
-    const summary={status:tableOnly&&!bySport.get('table_tennis')?.board?'settlement_only':'completed',captured,reported,verified,pricingCaptured,capturedBySport,capturedWithPrice,pricesRechecked,feeds:bySport.size,closingQueries:calls,checkedAt:new Date(started).toISOString()};
+    const historyRead=bySport.get('table_tennis')?.historyRead;
+    const summary={status:tableOnly&&!bySport.get('table_tennis')?.board?'settlement_only':historyRead&&!historyRead.todayFresh
+      ?'cached_results':'completed',captured,reported,verified,pricingCaptured,capturedBySport,capturedWithPrice,pricesRechecked,
+      feeds:bySport.size,closingQueries:calls,checkedAt:new Date(started).toISOString(),
+      ...(historyRead?{resultDays:historyRead.days,resultQueries:historyRead.requests,resultBytes:historyRead.bytes,elapsedMs:this.now()-started}:{}),
+    };
     if(weekly){
       const all=weeklyRows(await this.rows(db,owner,new Date(weeklyStart-60_000).toISOString(),new Date(weeklyEnd+hour).toISOString()));
       console.info(JSON.stringify({weeklyPingPongRun:summary,weekly:weeklySummary(all),evBands:blindAudit(all).bands}));

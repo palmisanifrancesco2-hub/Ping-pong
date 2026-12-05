@@ -1,7 +1,7 @@
 import {describe, expect, it, vi} from 'vitest';
 import {movioddsRequest} from '../server/moviodds-request';
 import {MoviOddsFeed} from '../server/moviodds';
-import {ResultsFeed} from '../server/results';
+import {datedResultsByteLimit,ResultsFeed} from '../server/results';
 import {checkMoviOdds} from '../server/moviodds-discovery';
 
 const env = {MOVIODDS_API_KEY: 'synthetic-provider-key-only'};
@@ -62,5 +62,27 @@ describe('private MoviOdds authentication', () => {
     await expect(feed.board()).rejects.toThrow('MOVIODDS_COOLDOWN');
     expect(fetcher).toHaveBeenCalledTimes(1);
     await expect(new ResultsFeed(fetcher, Date.now, env).archive()).rejects.toMatchObject({message:'RESULTS_UNAVAILABLE',cause:'RESULTS_HTTP_403'});
+  });
+  it('uses the documented UTC date, measures decoded bytes and never falls back to the full archive', async () => {
+    const now=Date.parse('2026-12-05T12:00:00Z');
+    const date='2026-12-05';
+    const body=JSON.stringify({source:'postgres',results:[]});
+    const fetcher=vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(body))
+      .mockResolvedValueOnce(new Response(new Uint8Array(datedResultsByteLimit+1)));
+    const feed=new ResultsFeed(fetcher,()=>now,env);
+    await expect(feed.day(date)).resolves.toMatchObject({source:'postgres',bytes:Buffer.byteLength(body)});
+    await expect(feed.day(date)).rejects.toMatchObject({cause:'RESULTS_PAYLOAD_TOO_LARGE'});
+    expect(fetcher.mock.calls.map(([url])=>String(url))).toEqual([
+      'https://moviodds.com/results?sport=table_tennis&date=2026-12-05',
+      'https://moviodds.com/results?sport=table_tennis&date=2026-12-05',
+    ]);
+  });
+  it('rejects a dated response containing results outside the requested UTC day',async()=>{
+    const fetcher=vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({source:'postgres',results:[{
+      fixture_id:'test',sport:'table_tennis',home:'A',away:'B',league:'Test',status:'finished',
+      final_score:'11-5,11-7,11-8',finished_at:'2026-12-04T23:59:00Z',
+    }]}));
+    const feed=new ResultsFeed(fetcher,()=>Date.parse('2026-12-05T12:00:00Z'),env);
+    await expect(feed.day('2026-12-05')).rejects.toMatchObject({cause:'RESULTS_DATE_MISMATCH'});
   });
 });
