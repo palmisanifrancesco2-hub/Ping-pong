@@ -38,6 +38,11 @@ const externalEloSlope=.851669859603553;
 const historyStart=Date.parse('2026-11-16T00:00:00Z');
 type CollectionMode='daily'|'weekly'|'history';
 
+export function historyClosingBudget(at:number) {
+  const utc=new Date(at);
+  return utc.getUTCHours()%4===0&&utc.getUTCMinutes()<20?1:0;
+}
+
 export function weeklyScanOverdue(lastSuccess:number, now:number) {
   return !Number.isFinite(lastSuccess)||lastSuccess<=0||now-lastSuccess>=45*minute;
 }
@@ -471,7 +476,8 @@ export class BlindStudy {
   constructor(private env:Env,private now=Date.now,private feed:Pick<MoviOddsFeed,'board'>=new MoviOddsFeed(fetch,now,env),
     private results=new ResultsFeed(fetch,now,env),private additional=new IndividualSports(env,now),private fetcher=fetch,
     private weeklyFeed:Pick<MoviOddsFeed,'board'>=new MoviOddsFeed<'table_tennis'>(fetcher,now,env,undefined,tableTennisWinnerGroup),
-    private historyFeed:Pick<MoviOddsFeed,'board'>=new MoviOddsFeed(fetcher,now,env,'table_tennis')){
+    private historyFeed:Pick<MoviOddsFeed,'board'>=new MoviOddsFeed(fetcher,now,env,'table_tennis'),
+    private historyWinnerFeed:Pick<MoviOddsFeed,'board'>=new MoviOddsFeed(fetcher,now,env,'table_tennis',tableTennisWinnerGroup)){
     this.store=new ForecastStore(env,now);
     this.owner=new ProspectiveStudy(env,now);
   }
@@ -552,10 +558,12 @@ export class BlindStudy {
     const owner=await this.owner.ownerId();
     return this.execute(owner,this.now()+120_000,false,'history');
   }
-  private async source(sport:IndividualSport,mode:CollectionMode):Promise<Source>{
+  private async source(sport:IndividualSport,mode:CollectionMode,started:number):Promise<Source>{
     const weekly=mode!=='daily';
     if(sport==='table_tennis'){
-      const [board,results]=await Promise.allSettled([(mode==='weekly'?this.weeklyFeed:mode==='history'?this.historyFeed:this.feed).board(),this.results.archive()]);
+      const quoteFeed=mode==='weekly'?this.weeklyFeed:mode==='history'
+        ?(historyClosingBudget(started)?this.historyFeed:this.historyWinnerFeed):this.feed;
+      const [board,results]=await Promise.allSettled([quoteFeed.board(),this.results.archive()]);
       if(board.status==='rejected')console.warn(JSON.stringify({weeklyStudyFeed:'board',code:sourceFailure(board.reason)}));
       if(results.status==='rejected'){
         console.warn(JSON.stringify({weeklyStudyFeed:'results',code:sourceFailure(results.reason)}));
@@ -583,7 +591,7 @@ export class BlindStudy {
   }
   private async execute(owner:string,deadline:number,bootstrap:boolean,mode:CollectionMode='daily',recovery=false,heartbeat?:string){
     const db=this.store.db(), started=this.now(), isoStart=new Date(started).toISOString();
-    const day=isoStart.slice(0,10), bucket=mode==='history'?120:recovery?15:mode==='weekly'?30:10;
+    const day=isoStart.slice(0,10), bucket=mode==='history'?20:recovery?15:mode==='weekly'?30:10;
     const prefix=recovery?'weekly-recovery:':mode==='daily'?'':`${mode}:`;
     const slot=bootstrap?'bootstrap':`${prefix}${Math.floor(started/(bucket*minute))}`;
     const id=studyUuid(`${study}:${owner}:run:${slot}`);
@@ -620,7 +628,7 @@ export class BlindStudy {
     const bySport=new Map<IndividualSport,Source>();
     const feeds=tableOnly?(['table_tennis'] as const):sports;
     await Promise.all(feeds.map(async sport=>{
-      try{bySport.set(sport,await this.source(sport,mode));}catch(error){console.warn(JSON.stringify({blindStudySource:'unavailable',sport,code:sourceFailure(error)}));}
+      try{bySport.set(sport,await this.source(sport,mode,started));}catch(error){console.warn(JSON.stringify({blindStudySource:'unavailable',sport,code:sourceFailure(error)}));}
     }));
     const seen=new Set(prior.map(r=>JSON.stringify([r.parameters.forecast.sport,r.parameters.forecast.id])));
     if(tableOnly&&!bySport.has('table_tennis'))throw Error('BLIND_STUDY_SOURCE_UNAVAILABLE');
@@ -724,6 +732,7 @@ export class BlindStudy {
     }
     const resultMaps=new Map([...bySport].map(([sport,data])=>[sport,new Map(data.results.map(result=>[result.id,result]))]));
     let calls=0, next=0, closingAvailable=true;
+    const closingBudget=mode==='history'?historyClosingBudget(started):weekly?4:16;
     const oldestFirst=(weekly?weeklyRows(prior):tableOnly?prior.filter(r=>r.parameters.forecast.sport==='table_tennis'):prior).reverse();
     // Reserve half of the existing closing-check budget for the newer priced cohort.
     // Partition the eligible requests before interleaving so pending fixtures cannot skew it.
@@ -744,7 +753,7 @@ export class BlindStudy {
       const outcome=settleObserved(f,r,Date.parse(row.created_at),this.now());
       if(!outcome)continue;
       let attempts=p.attempts, lastAttempt=p.lastAttempt;
-      if(!outcome.invalid&&closingAvailable&&calls<(mode==='history'?2:weekly?4:16)&&attempts<2&&this.now()-lastAttempt>12*hour&&this.now()<deadline-10_000){
+      if(!outcome.invalid&&closingAvailable&&calls<closingBudget&&attempts<2&&this.now()-lastAttempt>12*hour&&this.now()<deadline-10_000){
         if(this.now()<next)await new Promise(resolve=>setTimeout(resolve,next-this.now()));
         next=this.now()+2200;calls++;attempts++;lastAttempt=this.now();
         try{

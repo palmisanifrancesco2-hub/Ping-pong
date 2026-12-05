@@ -1,5 +1,5 @@
 import {describe,expect,it} from 'vitest';
-import {BlindStudy,agreementBlend,blindArchiveCsv,blindAudit,blindHistory,blindSummary,buildElo,freezeWinner,marketBlend25,recheckedPriceSummary,recheckWinnerPrices,settleObserved,tournamentDay,weeklyClosingOrder,weeklyScanOverdue} from '../server/blind-study';
+import {BlindStudy,agreementBlend,blindArchiveCsv,blindAudit,blindHistory,blindSummary,buildElo,freezeWinner,historyClosingBudget,marketBlend25,recheckedPriceSummary,recheckWinnerPrices,settleObserved,tournamentDay,weeklyClosingOrder,weeklyScanOverdue} from '../server/blind-study';
 import {disagreementStartAt} from '../src/domain/underdog-study';
 import type {FeedMatch,FeedQuote} from '../src/shared/board';
 
@@ -12,6 +12,15 @@ const opponent={...quote,sel_id:'b',label:'B',odds_dec:1.7};
 const result={id:'1',home:'A',away:'B',league:'ATP Test',homeWon:true,availableAt:iso(now+800_000),finishedAt:iso(now+700_000)};
 
 describe('winner observation frozen before outcome',()=>{
+  it('budgets fewer than 5000 calls for a 31-day month of complete 20-minute scans',()=>{
+    const start=Date.parse('2026-12-01T00:05:00Z');
+    const scans=31*24*3;
+    const closingCalls=Array.from({length:scans},(_,i)=>historyClosingBudget(start+i*20*60_000))
+      .reduce<number>((total,limit)=>total+limit,0);
+    expect(closingCalls).toBe(186);
+    // Include a fallback request on each scan that reads every market.
+    expect(2*scans+2*closingCalls).toBe(4836);
+  });
   it('records a later single and pair without changing the original forecast, and scores only pre-start pairs',()=>{
     const at=now+60_000;
     const home={...quote,group_id:'920000',line:'To Win',side:'A',odds_dec:2};

@@ -10,7 +10,7 @@ const weekDate=new Intl.DateTimeFormat('it-IT',{dateStyle:'medium',timeZone:'UTC
 function StudyHistory({history,scheduled,checkedAt,selectWeek}:{history:BlindHistory;scheduled:boolean;checkedAt:string;selectWeek:(week:string)=>void}){
   return <div>
     <h3>Storico e confronto nel tempo · Tennis tavolo</h3>
-    {scheduled&&<p>{checkedAt<history.startsAt?`Dal ${dateTime(history.startsAt)} la raccolta prosegue ogni due ore.`:'Raccolta programmata ogni due ore.'}</p>}
+    {scheduled&&<p>{checkedAt<history.startsAt?`Dal ${dateTime(history.startsAt)} la raccolta prosegue ogni 20 minuti.`:'Raccolta programmata ogni 20 minuti.'}</p>}
     <p>Periodi di 12 settimane UTC, per data della previsione. Il punteggio Brier confronta le probabilità sulle stesse partite con inizio verificato. Più è basso, meglio è.</p>
     {history.older&&<button className="text-button" onClick={()=>selectWeek(history.older!)}>Settimane precedenti</button>}
     {history.newer&&<button className="text-button" onClick={()=>selectWeek(history.newer!)}>Settimane successive</button>}
