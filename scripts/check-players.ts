@@ -11,10 +11,12 @@ import expansionProtocol from '../research/protocol-expansion-v35.json' with {ty
 import {benchmarkFreshResults} from './benchmark-fresh-results.js';
 import model from'../models/elo-v1.json' with{type:'json'};
 try {
-  const archive=await new ResultsFeed().archive();
-  console.info(JSON.stringify({playerDataVerification:'success',source:archive.source,results:archive.results.length,rejected:archive.rejected,from:archive.from,to:archive.to,checkedAt:archive.checkedAt,modelValidated:model.validated,validation:model.validation}));
+  const feed=new ResultsFeed();
+  const date=process.env.VERCEL_ENV ? new Date(Date.now()-86_400_000).toISOString().slice(0,10) : undefined;
+  const archive=date ? await feed.day(date) : await feed.archive();
+  console.info(JSON.stringify({playerDataVerification:'success',source:archive.source,date,bytes:archive.bytes,results:archive.results.length,rejected:archive.rejected,from:archive.from,to:archive.to,checkedAt:archive.checkedAt,modelValidated:model.validated,validation:model.validation}));
   if (process.env.VERCEL_ENV === 'production') {
-    if (archive.checkedAt.startsWith(expansionProtocol.movioddsTestBefore)) {
+    if (!date&&archive.checkedAt.startsWith(expansionProtocol.movioddsTestBefore)) {
       try { console.info(JSON.stringify(benchmarkFreshResults(archive))); }
       catch { console.warn('EXPANSION_BENCHMARK_UNAVAILABLE'); }
     }
@@ -66,8 +68,9 @@ try {
       }));
     } catch { console.warn('WINNER_DISPLAY_VERIFICATION_UNAVAILABLE'); }
   }
-} catch {
-  console.error('PLAYER_DATA_VERIFICATION_FAILED');
+} catch (error) {
+  const cause=error instanceof Error&&typeof error.cause==='string'&&/^RESULTS_[A-Z0-9_]+$/.test(error.cause)?error.cause:undefined;
+  console.error(JSON.stringify({playerDataVerification:'failed',code:cause??'PLAYER_DATA_VERIFICATION_FAILED'}));
   process.exitCode=1;
 }
 
