@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import { additionalSports, type IndividualSport } from '../src/shared/individual-sports.js';
 import {blindEvBands,type BlindAudit,type BlindEvBands,type BlindHistory,type BlindHistoryWeek,
-  type BlindHighEv,type BlindSportSummary,type BlindStudyReport,type BlindTournamentDay} from '../src/shared/blind-study.js';
+  type BlindHighEv,type BlindSportSummary,type BlindStudyReport,type BlindTournamentDay,type RecheckedPriceSummary} from '../src/shared/blind-study.js';
 import type { Board, FeedMatch, FeedQuote } from '../src/shared/board.js';
 import { marketIdentity, quoteStatus } from '../src/shared/board.js';
 import { eloProbability, playerKey } from '../src/domain/player-model.js';
@@ -58,7 +58,8 @@ export type FrozenWinner={
   agreementBlendHomeProbability?:number;
 };
 type Outcome={winner:'home'|'away';finishedAt:string;availableAt:string;actualGuard:number|null;invalid:boolean;sets?:[number,number][];pricingClosing?:ReturnType<typeof archivedPricingPairs>;closing?:{homeOdds:number;awayOdds:number}};
-type Row={id:string;created_at:string;parameters:{study:string;userId:string;forecast:FrozenWinner;hash:string;attempts:number;lastAttempt:number;outcome:Outcome|null}};
+type RecheckedPrice={observedAt:number;prices:NonNullable<FrozenWinner['prices']>};
+type Row={id:string;created_at:string;parameters:{study:string;userId:string;forecast:FrozenWinner;hash:string;attempts:number;lastAttempt:number;outcome:Outcome|null;recheckedPrice?:RecheckedPrice;recheckedPair?:RecheckedPrice}};
 type Db=ReturnType<ForecastStore['db']>;
 type Source={board:Board<IndividualSport>|null;results:History[];archive?:Awaited<ReturnType<ResultsFeed['archive']>>;score?: (m:Match)=>number|undefined};
 
@@ -74,6 +75,43 @@ function pairedPrices(m:Match,quotes:FeedQuote[],now:number):FrozenWinner['price
   const a=participants.get(normalized(m.home)),b=participants.get(normalized(m.away));
   if(Number(!!a)+Number(!!b)!==quotes.length)return null;
   return {home:a?{odds:a.odds_dec,quoteAt:a.ts}:null,away:b?{odds:b.odds_dec,quoteAt:b.ts}:null};
+}
+
+export function recheckWinnerPrices(p:Row['parameters'], match:FeedMatch, at:number) {
+  const f=p.forecast;
+  const starts=Date.parse(match.kickoff_utc??'');
+  if(p.outcome||p.recheckedPair||(f.prices?.home&&f.prices.away)||f.sport!=='table_tennis'||
+     match.id!==f.id||match.league!==f.league||match.home!==f.home||match.away!==f.away||
+     match.in_play||at<=f.seenAt||!Number.isFinite(starts)||at+lead>=Math.min(f.scheduledAt,starts))return;
+  const prices=pairedPrices(match,bookmakerWinnerPrices(match,at),at);
+  if(!prices)return;
+  const observation={observedAt:at,prices};
+  if(prices.home&&prices.away)return {recheckedPair:observation};
+  if(!p.recheckedPrice&&((prices.home&&!f.prices?.home)||(prices.away&&!f.prices?.away)))return {recheckedPrice:observation};
+}
+
+export function recheckedPriceSummary(rows:Row[]):RecheckedPriceSummary {
+  let observed=0,pairs=0,verified=0,modelBrier=0,marketBrier=0,candidateBrier=0;
+  for(const {parameters:p} of rows){
+    if(!p.recheckedPrice&&!p.recheckedPair)continue;
+    observed++;
+    const pair=p.recheckedPair;
+    if(!pair?.prices.home||!pair.prices.away)continue;
+    pairs++;
+    const {forecast:f,outcome:o}=p;
+    if(!o||o.invalid||o.actualGuard===null||pair.observedAt>=o.actualGuard)continue;
+    const market=fairMarketProbability(pair.prices.home.odds,pair.prices.away.odds);
+    if(market===null)continue;
+    const y=Number(o.winner==='home');
+    // Fixed before observing results. This candidate uses the market at the later snapshot.
+    const candidate=.9*market+.1*f.homeProbability;
+    verified++;
+    modelBrier+=(f.homeProbability-y)**2;
+    marketBrier+=(market-y)**2;
+    candidateBrier+=(candidate-y)**2;
+  }
+  return {observed,pairs,comparison:verified?{count:verified,modelBrier:modelBrier/verified,
+    marketBrier:marketBrier/verified,candidateBrier:candidateBrier/verified}:null};
 }
 
 export function agreementBlend(sports:number,prices:FrozenWinner['prices']) {
@@ -237,7 +275,10 @@ export function blindArchiveCsv(rows:Row[]) {
     const clean=value??'';
     return '"'+(/^[\s]*[=+@-]/.test(clean)?"'":'')+clean.replaceAll('"','""')+'"';
   };
-  const records=rows.filter(r=>r.parameters.forecast.sport==='table_tennis').map(({parameters:{forecast:f,outcome:o}})=>{
+  header.push('recheck_single_observed_utc','recheck_single_home_odds','recheck_single_away_odds',
+    'recheck_single_home_quote_utc','recheck_single_away_quote_utc','recheck_pair_observed_utc',
+    'recheck_pair_home_odds','recheck_pair_away_odds','recheck_pair_home_quote_utc','recheck_pair_away_quote_utc');
+  const records=rows.filter(r=>r.parameters.forecast.sport==='table_tennis').map(({parameters:{forecast:f,outcome:o,recheckedPrice,recheckedPair}})=>{
     const home=f.prices?.home,away=f.prices?.away;
     const status=!o?'pending':o.invalid?'invalid':o.actualGuard===null?'reported':'verified';
     const byBand=blindEvBands.map(({minimumOdds,minimumEv})=>{
@@ -250,7 +291,9 @@ export function blindArchiveCsv(rows:Row[]) {
       f.homeProbability,1-f.homeProbability,1/f.homeProbability,1/(1-f.homeProbability),home?.odds,away?.odds,home?.quoteAt,away?.quoteAt,
       home?f.homeProbability*home.odds-1:null,away?(1-f.homeProbability)*away.odds-1:null,...byBand[0],
       o?.actualGuard!=null?new Date(o.actualGuard).toISOString():null,
-      home&&away?fairMarketProbability(home.odds,away.odds):null,f.peerHomeProbability,f.marketBlend25HomeProbability,f.externalEloCalibratedHomeProbability,f.agreementBlendHomeProbability,...byBand[1],...byBand[2]].map(cell).join(',');
+      home&&away?fairMarketProbability(home.odds,away.odds):null,f.peerHomeProbability,f.marketBlend25HomeProbability,f.externalEloCalibratedHomeProbability,f.agreementBlendHomeProbability,...byBand[1],...byBand[2],
+      ...[recheckedPrice,recheckedPair].flatMap(snapshot=>[snapshot&&new Date(snapshot.observedAt).toISOString(),
+        snapshot?.prices.home?.odds,snapshot?.prices.away?.odds,snapshot?.prices.home?.quoteAt,snapshot?.prices.away?.quoteAt])].map(cell).join(',');
   });
   return [header.join(','),...records].join('\r\n')+'\r\n';
 }
@@ -311,11 +354,11 @@ function weeklyRows(rows:Row[]) {
   return rows.filter(({parameters:{forecast:f}})=>f.sport==='table_tennis'&&f.seenAt>=weeklyStart&&f.seenAt<weeklyEnd&&f.scheduledAt<weeklyEnd);
 }
 
-export function weeklyClosingOrder<T extends {parameters:{forecast:Pick<FrozenWinner,'seenAt'|'prices'>}}>(oldestFirst:T[]) {
+export function weeklyClosingOrder<T extends {parameters:{forecast:Pick<FrozenWinner,'seenAt'|'prices'>;recheckedPair?:RecheckedPrice}}>(oldestFirst:T[]) {
   const newer:T[]=[],other:T[]=[];
   for(const row of oldestFirst){
     const {seenAt,prices}=row.parameters.forecast;
-    (seenAt>=disagreementStartAt&&prices?.home&&prices?.away?newer:other).push(row);
+    (seenAt>=disagreementStartAt&&((prices?.home&&prices?.away)||row.parameters.recheckedPair)?newer:other).push(row);
   }
   const order:T[]=[];
   for(let i=0;i<Math.max(newer.length,other.length);i++){
@@ -406,7 +449,7 @@ export function blindHistory(rows:Row[],now:number,last=utcWeek(now)):BlindHisto
       candidate:candidateCount?{count:candidateCount,brier:candidateBrier/candidateCount,marketBrier:candidateMarketBrier/candidateCount}:null,
       external:externalCount?{count:externalCount,brier:externalBrier/externalCount,
         eloBrier:externalEloBrier/externalCount,marketBrier:externalMarketBrier/externalCount}:null,
-      agreement:agreementBenchmark(group),disagreements:weeklyDisagreement(group).forward});
+      agreement:agreementBenchmark(group),disagreements:weeklyDisagreement(group).forward,recheckedPrices:recheckedPriceSummary(group)});
   }
   const latest=utcWeek(now);
   return {startsAt:new Date(weeklyEnd).toISOString(),weeks,
@@ -581,6 +624,26 @@ export class BlindStudy {
     }));
     const seen=new Set(prior.map(r=>JSON.stringify([r.parameters.forecast.sport,r.parameters.forecast.id])));
     if(tableOnly&&!bySport.has('table_tennis'))throw Error('BLIND_STUDY_SOURCE_UNAVAILABLE');
+    let pricesRechecked=0;
+    const historyBoard=mode==='history'?bySport.get('table_tennis')?.board:undefined;
+    if(historyBoard){
+      const byId=new Map(historyBoard.matches.map(match=>[match.id,match as FeedMatch]));
+      for(const row of prior){
+        if(this.now()>=deadline-35_000||this.now()-Date.parse(historyBoard.checkedAt)>30_000)break;
+        const p=row.parameters,f=p.forecast;
+        if(f.seenAt<weeklyEnd)continue;
+        const match=byId.get(f.id);
+        const observation=match&&recheckWinnerPrices(p,match,this.now());
+        if(!observation)continue;
+        const field=observation.recheckedPair?'recheckedPair':'recheckedPrice';
+        const parameters={...p,...observation};
+        const saved=await db.from('model_versions').update({parameters}).eq('id',row.id)
+          .eq('parameters->>hash',p.hash).eq('parameters->>lastAttempt',String(p.lastAttempt))
+          .is('parameters->>outcome',null).is(`parameters->>${field}`,null).select('id');
+        if(saved.error)throw Error('BLIND_STUDY_PRICE_RECHECK_FAILED');
+        if(saved.data?.length){row.parameters=parameters;pricesRechecked++;}
+      }
+    }
     const left=tableOnly ? (weekly&&started>=weeklyEnd?0:Infinity)
       : Math.max(0,dailyLimit-prior.filter(r=>new Date(r.parameters.forecast.seenAt).toISOString().slice(0,10)===day).length);
     // Round-robin across feeds, then earliest kickoff within each sport.
@@ -710,15 +773,19 @@ export class BlindStudy {
       const result=await db.from('model_versions').update({parameters:{...p,outcome,attempts,lastAttempt}}).eq('id',row.id)
         .eq('parameters->>hash',p.hash).eq('parameters->>lastAttempt',String(p.lastAttempt)).select('id');
       if(result.error)throw Error('BLIND_STUDY_SETTLEMENT_FAILED');
-      if(result.data?.length){if(!p.outcome&&!outcome.invalid)reported++;if(outcome.actualGuard!==null&&!outcome.invalid)verified++;}
+      if(result.data?.length){
+        if(!p.outcome&&!outcome.invalid)reported++;
+        if(outcome.actualGuard!==null&&!outcome.invalid)verified++;
+        row.parameters={...p,outcome,attempts,lastAttempt};
+      }
     }
-    const summary={status:tableOnly&&!bySport.get('table_tennis')?.board?'settlement_only':'completed',captured,reported,verified,pricingCaptured,capturedBySport,capturedWithPrice,feeds:bySport.size,closingQueries:calls,checkedAt:new Date(started).toISOString()};
+    const summary={status:tableOnly&&!bySport.get('table_tennis')?.board?'settlement_only':'completed',captured,reported,verified,pricingCaptured,capturedBySport,capturedWithPrice,pricesRechecked,feeds:bySport.size,closingQueries:calls,checkedAt:new Date(started).toISOString()};
     if(weekly){
       const all=weeklyRows(await this.rows(db,owner,new Date(weeklyStart-60_000).toISOString(),new Date(weeklyEnd+hour).toISOString()));
       console.info(JSON.stringify({weeklyPingPongRun:summary,weekly:weeklySummary(all),evBands:blindAudit(all).bands}));
       logWeeklyDisagreement(weeklyDisagreement(all));
       console.info(JSON.stringify({weeklyDayCohort:tournamentDay(all,started)}));
-    }else if(tableOnly)console.info(JSON.stringify({longitudinalPingPongRun:summary}));
+    }else if(tableOnly)console.info(JSON.stringify({longitudinalPingPongRun:summary,recheckedPrices:recheckedPriceSummary(prior)}));
     else console.info(JSON.stringify({blindStudyRun:summary}));
     return summary;
   }

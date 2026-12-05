@@ -19,6 +19,10 @@ function StudyHistory({history,scheduled,checkedAt,selectWeek}:{history:BlindHis
       <p>Esatto {row.exact} · Sbagliato {row.incorrect} · In attesa {row.pending} · Esclusi {row.invalid}</p>
       <p>Con inizio verificato · Esatto {row.verifiedExact} · Sbagliato {row.verifiedIncorrect}</p>
       {row.paired>0&&<p>Brier su {row.paired} partite · Modello {row.brier?.toFixed(4)} · Bet365 {row.marketBrier?.toFixed(4)}</p>}
+      {!!row.recheckedPrices?.observed&&<div>
+        <p>Quote recuperate al ricontrollo · {row.recheckedPrices.observed} partite, {row.recheckedPrices.pairs} con entrambe le quote</p>
+        {row.recheckedPrices.comparison&&<p>Brier su {row.recheckedPrices.comparison.count} partite verificate con entrambe le quote recuperate · Modello {row.recheckedPrices.comparison.modelBrier.toFixed(4)} · Bet365 {row.recheckedPrices.comparison.marketBrier.toFixed(4)} · Variante sperimentale 90% Bet365 e 10% modello {row.recheckedPrices.comparison.candidateBrier.toFixed(4)}</p>}
+      </div>}
       {row.peer&&<p>Brier su {row.peer.count} partite comuni ai tre metodi · Modello {row.peer.modelBrier.toFixed(4)} · Elo {row.peer.eloBrier.toFixed(4)} · Bet365 {row.peer.marketBrier.toFixed(4)}</p>}
       {row.candidate&&<p>Brier su {row.candidate.count} partite del nuovo test · Bet365 con correzione sportiva 25% {row.candidate.brier.toFixed(4)} · Bet365 {row.candidate.marketBrier.toFixed(4)}</p>}
       {row.external&&<p>Brier su {row.external.count} partite del test esterno Elo · Calibrato {row.external.brier.toFixed(4)} · Elo {row.external.eloBrier.toFixed(4)} · Bet365 {row.external.marketBrier.toFixed(4)}</p>}

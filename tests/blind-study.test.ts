@@ -1,5 +1,5 @@
 import {describe,expect,it} from 'vitest';
-import {BlindStudy,agreementBlend,blindArchiveCsv,blindAudit,blindHistory,blindSummary,buildElo,freezeWinner,marketBlend25,settleObserved,tournamentDay,weeklyClosingOrder,weeklyScanOverdue} from '../server/blind-study';
+import {BlindStudy,agreementBlend,blindArchiveCsv,blindAudit,blindHistory,blindSummary,buildElo,freezeWinner,marketBlend25,recheckedPriceSummary,recheckWinnerPrices,settleObserved,tournamentDay,weeklyClosingOrder,weeklyScanOverdue} from '../server/blind-study';
 import {disagreementStartAt} from '../src/domain/underdog-study';
 import type {FeedMatch,FeedQuote} from '../src/shared/board';
 
@@ -12,6 +12,30 @@ const opponent={...quote,sel_id:'b',label:'B',odds_dec:1.7};
 const result={id:'1',home:'A',away:'B',league:'ATP Test',homeWon:true,availableAt:iso(now+800_000),finishedAt:iso(now+700_000)};
 
 describe('winner observation frozen before outcome',()=>{
+  it('records a later single and pair without changing the original forecast, and scores only pre-start pairs',()=>{
+    const at=now+60_000;
+    const home={...quote,group_id:'920000',line:'To Win',side:'A',odds_dec:2};
+    const away={...home,sel_id:'b',side:'B',odds_dec:2};
+    const match:FeedMatch={...m,sport:'table_tennis',quotes:[home],group_status:{920000:{polled_at:iso(at)}}};
+    const forecast=freezeWinner(match,now,.8,'test',[])!;
+    const params={forecast,outcome:null,study:'blind-winner-v1',userId:'owner',hash:'test',attempts:0,lastAttempt:0};
+    const single=recheckWinnerPrices(params,match,at)!;
+    expect(single.recheckedPrice).toMatchObject({observedAt:at,prices:{home:{odds:2},away:null}});
+    expect(recheckWinnerPrices({...params,...single},match,at+1)).toBeUndefined();
+    expect(recheckWinnerPrices(params,{...match,group_status:{}},at)).toBeUndefined();
+    expect(recheckWinnerPrices(params,{...match,in_play:true},at)).toBeUndefined();
+    expect(recheckWinnerPrices(params,{...match,home:'C'},at)).toBeUndefined();
+    expect(recheckWinnerPrices(params,{...match,kickoff_utc:iso(at+120_000)},at)).toBeUndefined();
+    const pair=recheckWinnerPrices({...params,...single},{...match,quotes:[home,away]},at+1)!;
+    expect(pair.recheckedPair).toMatchObject({observedAt:at+1,prices:{home:{odds:2},away:{odds:2}}});
+    expect(forecast.prices).toBeNull();
+    const outcome={winner:'home' as const,finishedAt:iso(now+800_000),availableAt:iso(now+900_000),actualGuard:at+2,invalid:false};
+    const row={id:'match',created_at:iso(now+1),parameters:{...params,...single,...pair,outcome}};
+    expect(recheckedPriceSummary([row])).toMatchObject({observed:1,pairs:1,
+      comparison:{count:1,modelBrier:expect.closeTo(.04),marketBrier:.25,candidateBrier:expect.closeTo(.2209)}});
+    expect(recheckedPriceSummary([{...row,parameters:{...row.parameters,outcome:{...outcome,actualGuard:at+1}}}]).comparison).toBeNull();
+    expect(blindArchiveCsv([row])).toContain('recheck_pair_observed_utc');
+  });
   it('alternates recent priced fixtures with the older queue without using outcomes or odds size',()=>{
     const f=(id:string,seenAt:number,both=true)=>({id,parameters:{forecast:{seenAt,prices:{home:{odds:1.6,quoteAt:''},away:both?{odds:2.5,quoteAt:''}:null}}}});
     const rows=[f('old-1',disagreementStartAt-2),f('old-2',disagreementStartAt-1),

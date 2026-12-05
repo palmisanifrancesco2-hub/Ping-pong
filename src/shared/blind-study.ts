@@ -8,6 +8,10 @@ export type BlindSportSummary = {
   brier:number|null; marketBrier:number|null; paired:number;
 };
 export type AgreementBenchmark={count:number;disagreements:number;brier:number;marketBrier:number;sportsBrier:number};
+export type RecheckedPriceSummary={
+  observed:number;pairs:number;
+  comparison:{count:number;modelBrier:number;marketBrier:number;candidateBrier:number}|null;
+};
 export type BlindHistoryWeek = BlindSportSummary & {
   from:string;
   until:string;
@@ -15,6 +19,7 @@ export type BlindHistoryWeek = BlindSportSummary & {
   candidate:{count:number;brier:number;marketBrier:number}|null;
   external:{count:number;brier:number;eloBrier:number;marketBrier:number}|null;
   agreement?:AgreementBenchmark|null;
+  recheckedPrices?:RecheckedPriceSummary;
   disagreements:ReturnType<typeof disagreementReport>['forward'];
 };
 export type BlindHistory = {
